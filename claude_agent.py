@@ -212,31 +212,48 @@ def ask(question: str, history: list | None = None) -> tuple[str, list]:
             messages=messages,
         )
 
+        # Convertiamo i blocchi (TextBlock/ToolUseBlock, oggetti della SDK
+        # Anthropic) in dizionari "semplici", altrimenti Flask non riesce a
+        # salvarli in sessione (non sono JSON serializable di per sé).
+        plain_content = []
+        for block in response.content:
+            if block.type == "text":
+                plain_content.append({"type": "text", "text": block.text})
+            elif block.type == "tool_use":
+                plain_content.append(
+                    {
+                        "type": "tool_use",
+                        "id": block.id,
+                        "name": block.name,
+                        "input": block.input,
+                    }
+                )
+
+        messages.append({"role": "assistant", "content": plain_content})
+
         if response.stop_reason != "tool_use":
             final_text = "".join(
-                block.text for block in response.content if block.type == "text"
+                b["text"] for b in plain_content if b["type"] == "text"
             )
-            messages.append({"role": "assistant", "content": response.content})
             return final_text, messages
 
         # Gestisci le tool call
-        messages.append({"role": "assistant", "content": response.content})
         tool_results = []
-        for block in response.content:
-            if block.type != "tool_use":
+        for block in plain_content:
+            if block["type"] != "tool_use":
                 continue
-            if block.name == "run_sql":
-                result = run_sql(block.input["query"])
-            elif block.name == "get_ranking":
+            if block["name"] == "run_sql":
+                result = run_sql(block["input"]["query"])
+            elif block["name"] == "get_ranking":
                 result = get_ranking(
-                    block.input.get("limit", 10), block.input.get("name_filter", "")
+                    block["input"].get("limit", 10), block["input"].get("name_filter", "")
                 )
             else:
                 continue
             tool_results.append(
                 {
                     "type": "tool_result",
-                    "tool_use_id": block.id,
+                    "tool_use_id": block["id"],
                     "content": result,
                 }
             )

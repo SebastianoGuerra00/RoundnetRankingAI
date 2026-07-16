@@ -65,7 +65,16 @@ def chat():
     if not question:
         return jsonify({"error": "Messaggio vuoto"}), 400
 
+    # Se il motore è cambiato rispetto all'ultima domanda (es. da Ollama a
+    # Claude), i due formati di messaggi non sono compatibili: azzeriamo la
+    # cronologia per evitare errori, invece di mandare al motore sbagliato
+    # una history scritta nel formato dell'altro.
+    if session.get("engine") != ENGINE:
+        session["history"] = []
+        session["engine"] = ENGINE
+
     history = session.get("history", [])
+    
     answer, new_history = agent.ask(question, history)
 
     # Teniamo la history ragionevolmente corta per non far esplodere i costi
