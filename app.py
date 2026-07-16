@@ -1,0 +1,87 @@
+"""
+app.py
+------
+Piccola web app Flask con una chat per interrogare il ranking Roundnet.
+
+Esegui:
+    python app.py
+poi apri http://127.0.0.1:5000
+"""
+
+import os
+import time
+from collections import defaultdict, deque
+
+from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request, session
+
+load_dotenv()  # legge il file .env se presente
+
+# Scegli il motore: "ollama" (locale, gratuito) o "claude" (API, a pagamento)
+ENGINE = os.environ.get("ENGINE", "ollama").lower()
+
+if ENGINE == "claude":
+    import claude_agent as agent
+else:
+    import local_agent as agent
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-secret-change-me")
+
+# --- Rate limiting semplice per IP (protegge i costi su un sito pubblico) ---
+RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", 20))
+RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", 3600))
+_request_log = defaultdict(deque)
+
+
+def is_rate_limited(ip: str) -> bool:
+    now = time.time()
+    log = _request_log[ip]
+    while log and now - log[0] > RATE_LIMIT_WINDOW_SECONDS:
+        log.popleft()
+    if len(log) >= RATE_LIMIT_MAX_REQUESTS:
+        return True
+    log.append(now)
+    return False
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr) or "unknown"
+    ip = ip.split(",")[0].strip()  # se dietro un proxy, prende il primo IP reale
+    if is_rate_limited(ip):
+        return jsonify({
+            "error": f"Troppe richieste. Massimo {RATE_LIMIT_MAX_REQUESTS} "
+                     f"domande ogni {RATE_LIMIT_WINDOW_SECONDS // 60} minuti. Riprova più tardi."
+        }), 429
+
+    data = request.get_json(force=True)
+    question = (data.get("message") or "").strip()
+    if not question:
+        return jsonify({"error": "Messaggio vuoto"}), 400
+
+    history = session.get("history", [])
+    answer, new_history = agent.ask(question, history)
+
+    # Teniamo la history ragionevolmente corta per non far esplodere i costi
+    session["history"] = new_history[-20:]
+
+    return jsonify({"answer": answer})
+
+
+@app.route("/api/reset", methods=["POST"])
+def reset():
+    session.pop("history", None)
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    print(f"Motore attivo: {ENGINE}")
+    if ENGINE == "claude" and not os.environ.get("ANTHROPIC_API_KEY"):
+        print("ATTENZIONE: variabile ANTHROPIC_API_KEY non impostata.")
+    app.run(debug=True)
