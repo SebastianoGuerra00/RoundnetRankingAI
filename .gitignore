@@ -4,3 +4,4 @@ __pycache__/
 data/ranking.db
 venv/
 .venv/
+.flask_session/

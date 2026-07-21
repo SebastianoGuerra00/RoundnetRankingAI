@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request, session
+from flask_session import Session
 
 load_dotenv()  # legge il file .env se presente
 
@@ -27,6 +28,15 @@ else:
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-secret-change-me")
+
+# Le sessioni (cronologia chat) vengono salvate su file sul server, non nel
+# cookie del browser: il cookie del browser ha un limite di circa 4KB, che
+# una conversazione con più domande/risultati SQL può superare facilmente,
+# causando errori silenziosi. Con il filesystem non c'è questo limite.
+app.config["SESSION_TYPE"] = "filesystem"
+app.config["SESSION_FILE_DIR"] = os.path.join(os.path.dirname(__file__), ".flask_session")
+app.config["SESSION_PERMANENT"] = False
+Session(app)
 
 # --- Rate limiting semplice per IP (protegge i costi su un sito pubblico) ---
 RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", 20))
