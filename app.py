@@ -74,7 +74,6 @@ def chat():
         session["engine"] = ENGINE
 
     history = session.get("history", [])
-    
     answer, new_history = agent.ask(question, history)
 
     # Teniamo la history ragionevolmente corta per non far esplodere i costi

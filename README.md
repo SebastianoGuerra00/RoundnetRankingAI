@@ -2,7 +2,9 @@
 
 Chatbot che risponde a domande sul ranking GlickoS di RoundNet Club Bologna,
 combinando:
-- un database SQLite creato dal CSV delle partite (`data/games_arch.csv`)
+- un database SQLite creato da due file dati (`data/games_archive.csv` con lo
+  storico partite, `data/current_rating.csv` con le classifiche ufficiali
+  Open/Women già calcolate, RD incluso)
 - un LLM con **tool calling** — a scelta **Ollama** (locale, gratuito) o
   **Claude** (Anthropic API, a pagamento, più preciso) — che scrive ed
   esegue query SQL per rispondere con dati reali, e usa la metodologia del
@@ -13,7 +15,8 @@ combinando:
 ```
 roundnet_ai/
 ├── data/
-│   ├── games_arch.csv          <- il tuo CSV originale
+│   ├── games_archive.csv       <- storico partite
+│   ├── current_rating.csv      <- classifiche ufficiali Open/Women
 │   ├── methodology_guide.pdf   <- il PDF con la spiegazione del sistema
 │   └── ranking.db              <- generato da build_db.py (non versionare)
 ├── templates/
@@ -179,8 +182,9 @@ esempio:
 
 ## Aggiornare i dati in futuro
 
-Quando l'autore del ranking ti manda un CSV aggiornato:
-1. Sostituisci `data/games_arch.csv` con il nuovo file.
+Quando l'autore del ranking ti manda dati aggiornati:
+1. Sostituisci `data/games_archive.csv` e `data/current_rating.csv` con i
+   nuovi file (servono entrambi).
 2. Rilancia `python build_db.py` (ricrea il database da zero).
 3. Riavvia `python app.py`.
 

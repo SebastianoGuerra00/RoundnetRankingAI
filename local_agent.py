@@ -29,15 +29,25 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 client = ollama.Client(host=OLLAMA_HOST)
 
 SCHEMA_DESCRIPTION = """
-Tabella "player_current" in SQLite (UNA riga per giocatore, già pre-calcolata):
+Tabella "player_current_open" in SQLite (UNA riga per giocatore, classifica
+Open/maschile ufficiale, già pre-calcolata dal sistema GlickoS):
 - player (text): nome del giocatore
-- current_rating (float): rating ATTUALE, già calcolato. USA SEMPRE QUESTA
-  TABELLA per qualunque classifica/ranking/"chi ha il rating più alto".
-  NON provare a calcolare il rating dalla tabella "games", perché quella
-  contiene una riga per ogni partita e lo stesso giocatore comparirebbe più
-  volte con rating diversi (storici), causando classifiche sbagliate/duplicate.
+- nation (text): codice nazione (es. 'IT', 'DE', 'FR', 'US', 'SUI', 'BE', ...)
+- sex (text): 'M' o 'F'
+- current_rating (float): rating ATTUALE ufficiale
+- deviation (float): RD (Rating Deviation) attuale — incertezza sulla stima
 - n_games, wins, losses, draws, n_tournaments, win_pct: statistiche totali
-- first_tourn_date, last_tourn_date
+- last_tourn_date: ultima partita giocata
+- peak_elo, peak_rank, percentile: valori massimi/percentile raggiunti
+
+Tabella "player_current_women" in SQLite: stessa struttura identica, ma per
+la classifica Women. Un/a giocatore/giocatrice può comparire in entrambe le
+tabelle se ha giocato sia in categorie Open che Women.
+
+USA SEMPRE una di queste due tabelle per classifiche/ranking/"chi ha il
+rating più alto"/confronti tra giocatori. NON calcolare il rating dalla
+tabella "games": quella contiene una riga per ogni partita, quindi lo stesso
+giocatore comparirebbe più volte con valori storici diversi.
 
 Tabella "games" in SQLite (una riga = la prospettiva di UN giocatore su UNA partita):
 
@@ -50,17 +60,16 @@ Tabella "games" in SQLite (una riga = la prospettiva di UN giocatore su UNA part
 - Result (float): 1 = vittoria, 0.5 = pareggio, 0 = sconfitta
 - Score (text): risultato testuale (es. "Group Win (2:0)")
 - Weight (float): peso della fase di torneo
-- OwnRat (float): rating del player PRIMA della partita
-- OppRat (float): rating medio degli avversari PRIMA della partita
+- OwnRat (float): rating DI SQUADRA (media dei due giocatori) PRIMA della
+  partita — NON è il rating individuale del player.
+- OppRat (float): rating di squadra medio degli avversari PRIMA della partita
 - Odds (float): probabilità pre-partita di vittoria del player
 - Points (float): punti rating guadagnati/persi in quella partita
 - is_win, is_loss, is_draw (bool 0/1): flag derivati da Result
 
-Il "rating attuale" di un giocatore è già pronto nella tabella player_current
-(colonna current_rating) — non calcolarlo tu, usa direttamente quella.
-
 Note sul sistema di ranking (GlickoS, variante del Glicko):
-- Rating = forza stimata del giocatore. RD (non presente nel CSV) = incertezza.
+- Rating = forza stimata del giocatore. RD (deviation) = incertezza: più è
+  alta, meno il rating è affidabile (poche partite recenti o inattività).
 - Result: Win=1, Draw=0.5, Loss=0. Score 2-1/1-2 usano 0.75/0.25.
 - Weight varia per fase: Girone singolo 0.50, Girone doppio 0.775, Bracket 1,
   Finale 3° posto 0.85, Bracket perdenti 0.35, Placement 0.25.
@@ -75,8 +84,12 @@ SYSTEM_PROMPT = f"""Sei l'assistente del ranking Roundnet di RoundNet Club Bolog
 
 Regole:
 - Per classifiche, rating, "chi è più forte", top player, ecc. USA SEMPRE
-  il tool get_ranking. Non scrivere query SQL manuali per questo, anche se
-  ti sembra semplice: get_ranking è già corretto e testato.
+  il tool get_ranking (scegli division="open" o "women" in base alla
+  domanda; se non specificato, usa "open" di default). Non scrivere query
+  SQL manuali per questo.
+- Se la domanda menziona una nazione (es. "in Italia", "i migliori tedeschi"),
+  usa il parametro nation_filter di get_ranking con il codice nazione
+  corretto (es. 'IT', 'DE', 'FR', 'US', 'SUI', 'BE', 'SP', 'CA', 'AU', 'DEN').
 - Per QUALSIASI altra domanda su dati reali (statistiche di un giocatore,
   tornei, storico partite) usa il tool run_sql. Non inventare mai numeri.
 - Scrivi query SELECT valide per SQLite.
@@ -111,6 +124,21 @@ TOOLS = [
                             "la classifica generale."
                         ),
                     },
+                    "nation_filter": {
+                        "type": "string",
+                        "description": (
+                            "Opzionale: codice nazione esatto (es. 'IT', 'DE', "
+                            "'FR', 'US'). Lascia vuoto per la classifica "
+                            "internazionale completa."
+                        ),
+                    },
+                    "division": {
+                        "type": "string",
+                        "description": (
+                            "'open' (default) per la classifica Open/maschile, "
+                            "'women' per la classifica Women."
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -140,16 +168,23 @@ TOOLS = [
 ]
 
 
-def get_ranking(limit: int = 10, name_filter: str = "") -> str:
+def get_ranking(limit: int = 10, name_filter: str = "", nation_filter: str = "", division: str = "open") -> str:
     limit = max(1, min(int(limit or 10), 200))  # limite di sicurezza
+    table = "player_current_women" if str(division).lower().startswith("w") else "player_current_open"
     query = (
-        "SELECT player, current_rating, n_games, wins, n_tournaments "
-        "FROM player_current "
+        f"SELECT player, nation, current_rating, deviation, n_games, wins, n_tournaments "
+        f"FROM {table} "
     )
+    conditions = []
     params = []
     if name_filter:
-        query += "WHERE player LIKE ? "
+        conditions.append("player LIKE ?")
         params.append(f"%{name_filter}%")
+    if nation_filter:
+        conditions.append("nation = ?")
+        params.append(nation_filter)
+    if conditions:
+        query += "WHERE " + " AND ".join(conditions) + " "
     query += "ORDER BY current_rating DESC LIMIT ?"
     params.append(limit)
 
@@ -237,7 +272,9 @@ def ask(question: str, history: list | None = None) -> tuple[str, list]:
             elif fn["name"] == "get_ranking":
                 limit = fn["arguments"].get("limit", 10)
                 name_filter = fn["arguments"].get("name_filter", "")
-                result = get_ranking(limit, name_filter)
+                nation_filter = fn["arguments"].get("nation_filter", "")
+                division = fn["arguments"].get("division", "open")
+                result = get_ranking(limit, name_filter, nation_filter, division)
                 messages.append({"role": "tool", "content": result})
 
     # Se dopo max_rounds non ha ancora risposto in chiaro, forziamo una risposta

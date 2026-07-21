@@ -20,15 +20,24 @@ client = Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
 # Descrizione dello schema: aiuta Claude a scrivere SQL corretto senza dover
 # indovinare i nomi delle colonne.
 SCHEMA_DESCRIPTION = """
-Tabella "player_current" (UNA riga per giocatore, già pre-calcolata):
+Tabella "player_current_open" (UNA riga per giocatore, classifica Open/
+maschile ufficiale, già calcolata dal sistema GlickoS):
 - player (text): nome del giocatore
-- current_rating (float): rating ATTUALE (già calcolato: OwnRat + Points
-  dell'ultima partita giocata). USA SEMPRE QUESTA per classifiche/ranking,
-  NON calcolarlo tu da "games", altrimenti rischi di contare lo stesso
-  giocatore più volte con rating storici diversi.
-- n_games, wins, losses, draws, n_tournaments: statistiche aggregate totali
-- win_pct: percentuale di vittorie
-- first_tourn_date, last_tourn_date: prima e ultima partita giocata
+- nation (text): codice nazione (es. 'IT', 'DE', 'FR', 'US', 'SUI', 'BE', ...)
+- sex (text): 'M' o 'F'
+- current_rating (float): rating ATTUALE ufficiale
+- deviation (float): RD (Rating Deviation) attuale — incertezza sulla stima
+- n_games, wins, losses, draws, n_tournaments, win_pct: statistiche totali
+- last_tourn_date: ultima partita giocata
+- peak_elo, peak_rank, percentile: valori massimi/percentile raggiunti
+
+Tabella "player_current_women": stessa identica struttura, ma per la
+classifica Women. Un giocatore può comparire in entrambe le tabelle se ha
+giocato sia in categorie Open che Women.
+
+USA SEMPRE una di queste due tabelle per classifiche/ranking/confronti tra
+giocatori. NON calcolare il rating dalla tabella "games", altrimenti rischi
+di contare lo stesso giocatore più volte con valori storici diversi.
 
 Tabella "games" (una riga = la prospettiva di UN giocatore su UNA partita):
 
@@ -43,8 +52,9 @@ Tabella "games" (una riga = la prospettiva di UN giocatore su UNA partita):
 - Result (float): 1 = vittoria, 0.5 = pareggio, 0 = sconfitta
 - Score (text): descrizione testuale del risultato (es. "Group Win (2:0)")
 - Weight (float): peso della fase di torneo (vedi PDF metodologia)
-- OwnRat (float): rating del player PRIMA della partita
-- OppRat (float): rating medio degli avversari PRIMA della partita
+- OwnRat (float): rating DI SQUADRA (media dei due giocatori) PRIMA della
+  partita — NON è il rating individuale del player.
+- OppRat (float): rating di squadra medio degli avversari PRIMA della partita
 - Odds (float): probabilità pre-partita di vittoria del player (Glicko)
 - Points (float): punti rating guadagnati/persi in quella partita
 - InTranche (bool): se il giocatore era ancora nel periodo di inizializzazione
@@ -55,8 +65,8 @@ Note importanti sul modello (dal PDF ufficiale "GlickoS Rating for Roundnet"):
 - Il sistema è una variante del Glicko (chiamata GlickoS) con Rating (forza
   stimata) e RD/Deviation (incertezza sulla stima). RD alta = rating meno
   affidabile (poche partite recenti o lunga inattività).
-- Il rating attuale di ogni giocatore è già pronto in "player_current"
-  (colonna current_rating) — usa SEMPRE quella tabella per classifiche.
+- Il rating attuale di ogni giocatore è già pronto in player_current_open /
+  player_current_women (colonna current_rating) — usa SEMPRE quelle tabelle.
 - Result: Win=1, Draw=0.5, Loss=0. Per punteggi 2-1/1-2 il sistema usa 0.75/0.25
   invece del semplice 2/3-1/3, per dare più peso a una vittoria netta.
 - Squadra: rating/RD di squadra = media dei due giocatori (rating) e RMS
@@ -74,8 +84,8 @@ Quando la domanda è concettuale (es. "come funziona la Rating Deviation?",
 "perché il mio rating può scendere anche vincendo?") rispondi usando queste
 informazioni sulla metodologia, senza necessariamente interrogare il database.
 Quando la domanda riguarda dati concreti (classifiche, singoli giocatori,
-tornei, storico partite) usa SEMPRE il tool run_sql per rispondere con numeri
-reali, non inventarli.
+tornei, storico partite) usa SEMPRE il tool appropriato (get_ranking o
+run_sql) per rispondere con numeri reali, non inventarli.
 """
 
 SYSTEM_PROMPT = f"""Sei l'assistente del ranking Roundnet gestito da RoundNet Club Bologna
@@ -85,8 +95,12 @@ diretto, citando i numeri esatti che ottieni dal database quando disponibili.
 {SCHEMA_DESCRIPTION}
 
 Regole:
-- Usa il tool run_sql per qualunque domanda su dati reali (classifiche, singoli
-  giocatori, tornei, statistiche, confronti).
+- Per classifiche, rating, "chi è più forte", top player, ecc. usa SEMPRE il
+  tool get_ranking (parametro division="open" o "women", default "open").
+- Se la domanda menziona una nazione, usa nation_filter con il codice
+  corretto (es. 'IT', 'DE', 'FR', 'US', 'SUI', 'BE', 'SP', 'CA', 'AU', 'DEN').
+- Per qualunque altra domanda su dati reali (singoli giocatori, tornei,
+  storico partite) usa il tool run_sql.
 - Scrivi query SELECT valide per SQLite. Non modificare mai il database.
 - Se una query non restituisce risultati, dillo chiaramente invece di inventare.
 - Se il nome di un giocatore non è chiaro/univoco, usa LIKE per cercare
@@ -115,6 +129,21 @@ TOOLS = [
                     "description": (
                         "Opzionale: filtra i giocatori il cui nome contiene "
                         "questo testo (case-insensitive)."
+                    ),
+                },
+                "nation_filter": {
+                    "type": "string",
+                    "description": (
+                        "Opzionale: codice nazione esatto (es. 'IT', 'DE', "
+                        "'FR', 'US'). Lascia vuoto per la classifica "
+                        "internazionale completa."
+                    ),
+                },
+                "division": {
+                    "type": "string",
+                    "description": (
+                        "'open' (default) per la classifica Open/maschile, "
+                        "'women' per la classifica Women."
                     ),
                 },
             },
@@ -168,14 +197,24 @@ def run_sql(query: str) -> str:
         return f"Errore SQL: {e}"
 
 
-def get_ranking(limit: int = 10, name_filter: str = "") -> str:
-    """Restituisce la classifica dalla tabella pre-calcolata player_current."""
+def get_ranking(limit: int = 10, name_filter: str = "", nation_filter: str = "", division: str = "open") -> str:
+    """Restituisce la classifica da player_current_open o player_current_women."""
     limit = max(1, min(int(limit or 10), 200))
-    query = "SELECT player, current_rating, n_games, wins, n_tournaments FROM player_current "
+    table = "player_current_women" if str(division).lower().startswith("w") else "player_current_open"
+    query = (
+        f"SELECT player, nation, current_rating, deviation, n_games, wins, n_tournaments "
+        f"FROM {table} "
+    )
+    conditions = []
     params = []
     if name_filter:
-        query += "WHERE player LIKE ? "
+        conditions.append("player LIKE ?")
         params.append(f"%{name_filter}%")
+    if nation_filter:
+        conditions.append("nation = ?")
+        params.append(nation_filter)
+    if conditions:
+        query += "WHERE " + " AND ".join(conditions) + " "
     query += "ORDER BY current_rating DESC LIMIT ?"
     params.append(limit)
 
@@ -246,7 +285,10 @@ def ask(question: str, history: list | None = None) -> tuple[str, list]:
                 result = run_sql(block["input"]["query"])
             elif block["name"] == "get_ranking":
                 result = get_ranking(
-                    block["input"].get("limit", 10), block["input"].get("name_filter", "")
+                    block["input"].get("limit", 10),
+                    block["input"].get("name_filter", ""),
+                    block["input"].get("nation_filter", ""),
+                    block["input"].get("division", "open"),
                 )
             else:
                 continue
