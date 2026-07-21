@@ -81,13 +81,28 @@ def chat():
     # una history scritta nel formato dell'altro.
     if session.get("engine") != ENGINE:
         session["history"] = []
+        session["turn_starts"] = []
         session["engine"] = ENGINE
 
     history = session.get("history", [])
+    turn_starts = session.get("turn_starts", [])
+
+    # Segniamo dove inizia questo turno PRIMA di chiamare l'agente, così
+    # sappiamo qual è un punto di taglio "sicuro" (mai in mezzo a una coppia
+    # tool_use/tool_result, che altrimenti Claude rifiuta con un 400).
+    turn_starts.append(len(history))
     answer, new_history = agent.ask(question, history)
 
-    # Teniamo la history ragionevolmente corta per non far esplodere i costi
-    session["history"] = new_history[-20:]
+    # Teniamo solo gli ultimi MAX_HISTORY_TURNS turni COMPLETI, tagliando
+    # sempre a un confine di turno valido — mai a un numero fisso di messaggi.
+    max_turns = int(os.environ.get("MAX_HISTORY_TURNS", 6))
+    if len(turn_starts) > max_turns:
+        cut_at = turn_starts[-max_turns]
+        new_history = new_history[cut_at:]
+        turn_starts = [t - cut_at for t in turn_starts[-max_turns:]]
+
+    session["history"] = new_history
+    session["turn_starts"] = turn_starts
 
     return jsonify({"answer": answer})
 
@@ -95,6 +110,7 @@ def chat():
 @app.route("/api/reset", methods=["POST"])
 def reset():
     session.pop("history", None)
+    session.pop("turn_starts", None)
     return jsonify({"ok": True})
 
 
