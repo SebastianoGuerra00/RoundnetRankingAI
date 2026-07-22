@@ -1,4 +1,6 @@
 # Roundnet Ranking AI
+Sito di accesso al chatbot:
+https://roundnetrankingai.onrender.com
 
 Chatbot che risponde a domande sul ranking GlickoS di RoundNet Club Bologna,
 combinando:
